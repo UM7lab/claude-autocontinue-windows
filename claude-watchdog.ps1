@@ -207,10 +207,61 @@ function Resolve-ResetTime { param([string]$Text)
     return $t
 }
 
+# Extract the plain text of a log record's message. `content` may be a bare string or an
+# array of blocks (each block a string, a {text=...}, or a tool_result {content=...}).
+function Get-MessageText { param($Record)
+    $c = $Record.message.content
+    if ($null -eq $c) { return '' }
+    if ($c -is [string]) { return $c }
+    return (@($c | ForEach-Object {
+        if ($_ -is [string])          { $_ }
+        elseif ($null -ne $_.text)    { $_.text }
+        elseif ($_.content -is [string]) { $_.content }
+    }) -join ' ')
+}
+
+# 'user'-type records that are auto-generated and must NOT be mistaken for real manual input:
+#   <task-notification>    background-task completion notices
+#   <local-command-std*>   slash-command output echoed back into the log
+#   <command-name/...>     slash-command invocation echo
+$script:AutoUserMarkers = '<task-notification>|<local-command-stdout>|<local-command-stderr>|<command-name>|<command-message>|<command-args>'
+
+# Read the tail of a session .jsonl and return the newest timestamp found INSIDE the file
+# content (NOT the filesystem mtime). Claude sometimes appends timestamp-less records
+# (last-prompt, mode, permission-mode, file-history-snapshot, ...) to old, inactive session
+# files, which pushes their mtime ahead of the session that is genuinely stuck. Ranking by
+# the newest in-content timestamp keeps the watchdog pointed at the right file.
+function Get-LastContentTimestamp { param([string]$JsonlPath)
+    $tail = Get-Content -LiteralPath $JsonlPath -Tail 30 -Encoding UTF8 -ErrorAction SilentlyContinue
+    $max = [datetime]::MinValue
+    if (-not $tail) { return $max }
+    foreach ($line in $tail) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        try { $o = $line | ConvertFrom-Json } catch { continue }
+        if ($o.timestamp) {
+            try { $ts = [datetime]::Parse($o.timestamp).ToUniversalTime(); if ($ts -gt $max) { $max = $ts } } catch {}
+        }
+    }
+    return $max
+}
+
+# Pick the session .jsonl whose CONTENT was updated most recently. Primary sort key is the
+# newest in-content timestamp; filesystem mtime is only a tiebreaker (ties, or files whose
+# tail has no timestamped records). Returns a FileInfo or $null.
+function Select-ActiveJsonl { param([string]$Dir)
+    $files = @(Get-ChildItem -LiteralPath $Dir -Filter *.jsonl -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { return $null }
+    return $files |
+        Sort-Object -Property `
+            @{ Expression = { Get-LastContentTimestamp $_.FullName }; Descending = $true }, `
+            @{ Expression = { $_.LastWriteTime }; Descending = $true } |
+        Select-Object -First 1
+}
+
 # Read the tail of a session .jsonl and determine if it is stuck on a rate limit.
 # Returns: $null  OR  @{ LimitTs=[datetime]; ResetTime=[datetime]/$null; IsMonthly=$bool; Text=string }
 function Get-StuckInfo { param([string]$JsonlPath)
-    $tail = Get-Content -LiteralPath $JsonlPath -Tail 12 -Encoding UTF8 -ErrorAction SilentlyContinue
+    $tail = Get-Content -LiteralPath $JsonlPath -Tail 30 -Encoding UTF8 -ErrorAction SilentlyContinue
     if (-not $tail) { return $null }
 
     $lastUserTs   = [datetime]::MinValue
@@ -221,8 +272,16 @@ function Get-StuckInfo { param([string]$JsonlPath)
         $ts = [datetime]::MinValue
         if ($o.timestamp) { try { $ts = [datetime]::Parse($o.timestamp).ToLocalTime() } catch {} }
 
-        # Real user input (non-meta) after the limit means the user already resumed manually
-        if ($o.type -eq 'user' -and -not $o.isMeta) { if ($ts -gt $lastUserTs) { $lastUserTs = $ts } }
+        # Real user input (non-meta) after the limit means the user already resumed manually.
+        # But some 'user'-type records are auto-generated (background-task notifications,
+        # slash-command echoes / output) — those must NOT count as manual recovery, or we'd
+        # abandon the wait and never auto-continue. Skip records carrying those markers.
+        if ($o.type -eq 'user' -and -not $o.isMeta) {
+            $utxt = Get-MessageText $o
+            if ($utxt -notmatch $script:AutoUserMarkers) {
+                if ($ts -gt $lastUserTs) { $lastUserTs = $ts }
+            }
+        }
 
         if ($o.isApiErrorMessage -eq $true) {
             $txt = ''
@@ -257,8 +316,7 @@ function Get-StuckSessions {
         if (-not $cwd) { continue }
         $dir = Join-Path $ProjectsRoot (ConvertTo-ProjectDir $cwd)
         if (-not (Test-Path -LiteralPath $dir)) { continue }
-        $jsonl = Get-ChildItem -LiteralPath $dir -Filter *.jsonl -ErrorAction SilentlyContinue |
-                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $jsonl = Select-ActiveJsonl $dir
         if (-not $jsonl) { continue }
         $info = Get-StuckInfo $jsonl.FullName
         if ($info) {
@@ -308,7 +366,7 @@ if ($SelfTest) {
         Write-Host ("     cwd         : {0}" -f $cwd.TrimEnd('\','/')) -ForegroundColor Gray
         Write-Host ("     project dir : {0}  [{1}]" -f $dir, $(if($exists){'found'}else{'not found'})) -ForegroundColor $(if($exists){'Green'}else{'Yellow'})
         if ($exists) {
-            $j = Get-ChildItem -LiteralPath $dir -Filter *.jsonl -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $j = Select-ActiveJsonl $dir
             if ($j) {
                 $info = Get-StuckInfo $j.FullName
                 if ($info) { Write-Host ("     status      : stuck on rate limit -> {0}" -f $info.Text) -ForegroundColor Yellow }
@@ -355,6 +413,42 @@ if ($SelfTest) {
     $i2 = Get-StuckInfo $f2
     if (-not $i2) { Write-Host "  OK correctly identified as 'not stuck' when user already resumed" -ForegroundColor Green }
     else          { Write-Host "  FAILED! Reported stuck even though user resumed after the limit" -ForegroundColor Red }
+
+    # 4c: Auto-generated 'user' records (task notifications, slash-command output) after the
+    #     limit must NOT be treated as manual recovery -> should STILL be stuck
+    $autoNote = @{ type='user'; isMeta=$false; timestamp=$latIso; message=@{ role='user'; content='<task-notification>bg task finished</task-notification>' } } | ConvertTo-Json -Compress -Depth 6
+    $autoCmd  = @{ type='user'; isMeta=$false; timestamp=$latIso; message=@{ role='user'; content=@(@{ type='text'; text='<local-command-stdout>ok</local-command-stdout>' }) } } | ConvertTo-Json -Compress -Depth 6
+    $f3 = Join-Path $tdir 'autouser.jsonl'; Set-Content -LiteralPath $f3 -Value @($limitLine,$autoNote,$autoCmd) -Encoding UTF8
+    $i3 = Get-StuckInfo $f3
+    if ($i3) { Write-Host "  OK auto-generated user records ignored, still detected as stuck" -ForegroundColor Green }
+    else     { Write-Host "  FAILED! Auto-generated user record was mistaken for manual recovery" -ForegroundColor Red }
+
+    # 4d: A real limit followed by many timestamp-less junk records must stay within the
+    #     detection window (widened from 12 to 30 lines) -> should STILL be stuck
+    $junk = @(1..20 | ForEach-Object { @{ type='file-history-snapshot'; messageId="m$_" } | ConvertTo-Json -Compress -Depth 4 })
+    $f4 = Join-Path $tdir 'buried.jsonl'; Set-Content -LiteralPath $f4 -Value (@($limitLine) + $junk) -Encoding UTF8
+    $i4 = Get-StuckInfo $f4
+    if ($i4) { Write-Host "  OK limit message still found despite 20 trailing timestamp-less records" -ForegroundColor Green }
+    else     { Write-Host "  FAILED! Limit message pushed out of the detection window by junk records" -ForegroundColor Red }
+
+    # 4e: File selection must follow the newest IN-CONTENT timestamp, not filesystem mtime.
+    #     Simulate Claude appending timestamp-less records to an OLD, resumed session (which
+    #     bumps its mtime) while a NEWER session is genuinely stuck.
+    $seldir = Join-Path $tdir 'select'; New-Item -ItemType Directory -Force -Path $seldir | Out-Null
+    $stuckIso = (Get-Date).ToUniversalTime().AddSeconds(60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+    $stuckLimit = @{ type='assistant'; isApiErrorMessage=$true; timestamp=$stuckIso;
+        message=@{ role='assistant'; content=@(@{ type='text'; text="You've hit your limit $([char]0x00B7) resets 5am (Asia/Shanghai)" }) } } | ConvertTo-Json -Compress -Depth 6
+    $fStuck = Join-Path $seldir 'newer-stuck.jsonl'; Set-Content -LiteralPath $fStuck -Value $stuckLimit -Encoding UTF8
+    $fOld   = Join-Path $seldir 'older-resumed.jsonl'
+    Set-Content -LiteralPath $fOld -Value (@($limitLine,$userLine) + $junk[0]) -Encoding UTF8   # content ts = now+30s, older than stuck (now+60s)
+    # Push the OLD file's mtime ahead of the stuck file (as a timestamp-less append would)
+    (Get-Item -LiteralPath $fStuck).LastWriteTime = (Get-Date)
+    (Get-Item -LiteralPath $fOld).LastWriteTime   = (Get-Date).AddHours(1)
+    $sel = Select-ActiveJsonl $seldir
+    $selOk = $sel -and ($sel.Name -eq 'newer-stuck.jsonl') -and (Get-StuckInfo $sel.FullName)
+    if ($selOk) { Write-Host "  OK selected the content-newest (stuck) session, not the mtime-newest one" -ForegroundColor Green }
+    else        { Write-Host ("  FAILED! Picked '{0}' by mtime and missed the stuck session" -f $(if($sel){$sel.Name}else{'<none>'})) -ForegroundColor Red }
+
     Remove-Item -Recurse -Force -Path $tdir -ErrorAction SilentlyContinue
 
     Write-Host ''
